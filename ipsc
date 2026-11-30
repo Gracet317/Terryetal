@@ -1,0 +1,193 @@
+# iPSC neurons: all pairwise comparisons in ONE DESeq2 model
+
+Baseline = WT DMSO (same start). Harvest D35; AGO started D14 or D21.
+Low-count filter: >=10 raw counts in >= smallest group size (3) samples.
+Significance: BH padj <= 0.05 AND |log2FC| >= 0.5.
+Run the chunks in order. Chunk 6b (GSEA) is marked eval=FALSE so "Run All" skips it; run it by hand when ready. The working folder is set by root.dir in the setup chunk, so no setwd() is needed.
+
+## Setup: packages, folder, thresholds
+
+```{r}
+library(readxl); library(DESeq2); library(tidyverse); library(ComplexHeatmap)
+library(clusterProfiler); library(org.Hs.eg.db); library(enrichplot); library(ggrepel)
+
+knitr::opts_knit$set(root.dir = "path/to/working/folder")   # EDIT: folder containing Raw_counts_complied.xlsx
+padj_cut <- 0.05
+lfc_cut  <- 0.5      # iPSC rule: padj <= 0.05 and |log2FC| >= 0.5 (rat data used |log2FC| >= 0.1)
+is_deg <- function(r) !is.na(r$padj) & r$padj <= padj_cut & abs(r$log2FoldChange) >= lfc_cut
+dir.create("iPSC_results", showWarnings = FALSE)
+# Ensembl ID -> gene symbol (falls back to the Ensembl ID when no symbol exists)
+ens2name <- function(ids) {
+  sym <- suppressMessages(suppressWarnings(
+    mapIds(org.Hs.eg.db, keys = ids, column = "SYMBOL", keytype = "ENSEMBL", multiVals = "first")))
+  coalesce(unname(sym), ids)
+}
+```
+
+## 1. Counts: collapse duplicate IDs
+
+```{r}
+raw <- read_excel("Raw_counts_complied.xlsx")
+counts_mat <- raw %>% filter(!is.na(Gene), Gene != "") %>%
+  group_by(Gene) %>% summarise(across(everything(), sum), .groups = "drop") %>%
+  tibble::column_to_rownames("Gene") %>% as.matrix()
+anyDuplicated(rownames(counts_mat))                     # should be 0
+```
+
+## 2. Sample table (parsed from the column names)
+
+```{r}
+s <- colnames(counts_mat)
+coldata <- data.frame(
+  row.names = s,
+  start     = str_extract(s, "^D(14|21)"),
+  genotype  = case_when(str_detect(s, "WT") ~ "WT", str_detect(s, "PSEN2") ~ "PSEN2", TRUE ~ "APP"),
+  treatment = if_else(str_detect(s, "AGO"), "AGO", "DMSO")
+) %>% mutate(group = factor(paste(genotype, treatment, start, sep = "_")))
+table(coldata$group)       # expect WT_DMSO 3; mutant DMSO 3; mutant AGO 4 (each start)
+stopifnot(all(rownames(coldata) == colnames(counts_mat)))
+```
+
+## 3. Low-count filter, then ONE DESeq2 model
+
+```{r}
+min_n <- min(table(coldata$group))
+keep  <- rowSums(counts_mat >= 10) >= min_n
+cat("Genes before filter:", nrow(counts_mat), " after:", sum(keep), "\n")
+dds <- DESeqDataSetFromMatrix(countData = round(counts_mat[keep, ]), colData = coldata, design = ~ 0 + group)
+dds <- DESeq(dds)
+
+vsd <- vst(dds, blind = FALSE)
+normalized_counts <- assay(vsd)
+write.csv(data.frame(gene_name = ens2name(rownames(normalized_counts)), gene = rownames(normalized_counts),
+                     normalized_counts, check.names = FALSE),
+          "iPSC_results/iPSC_normalized_counts_vst.csv", row.names = FALSE)
+```
+
+## PCA (check genotype / treatment / start)
+
+```{r}
+pdf("iPSC_results/PCA.pdf"); print(plotPCA(vsd, "genotype")); print(plotPCA(vsd, "treatment")); print(plotPCA(vsd, "start")); dev.off()
+plotPCA(vsd, intgroup = "genotype")
+plotPCA(vsd, intgroup = "treatment")
+plotPCA(vsd, intgroup = "start")
+```
+
+## 4. List every pairwise comparison (edit to add/remove)
+
+```{r}
+grp <- function(g, tr, st) paste(g, tr, st, sep = "_")
+comparisons <- bind_rows(lapply(c("D14", "D21"), function(st) bind_rows(lapply(c("APP", "PSEN2"), function(g) tribble(
+  ~name,                          ~pos,                  ~neg,
+  paste0("Disease_", g, "_", st),   grp(g, "DMSO", st),   grp("WT", "DMSO", st),   # mutant vs WT (baseline)
+  paste0("AGOvsWT_", g, "_", st),   grp(g, "AGO", st),    grp("WT", "DMSO", st),   # treated mutant vs WT baseline
+  paste0("AGO_", g, "_", st),       grp(g, "AGO", st),    grp(g, "DMSO", st)       # AGO effect within the mutant
+)))))
+print(comparisons)
+```
+
+## 5. Helper functions
+
+```{r}
+cf <- function(pos, neg = NULL) {
+  w <- setNames(numeric(length(resultsNames(dds))), resultsNames(dds))
+  w[paste0("group", pos)] <- 1 / length(pos)
+  if (!is.null(neg)) w[paste0("group", neg)] <- -1 / length(neg)
+  w
+}
+get_res <- function(pos, neg) as.data.frame(results(dds, contrast = cf(pos, neg))) %>%
+  tibble::rownames_to_column("gene") %>%          # "gene" stays the Ensembl ID (needed for GSEA/joins)
+  mutate(gene_name = ens2name(gene), .before = 1)  # gene symbol is the first column of every table
+
+run_gsea <- function(r) {
+  gl <- r %>% filter(!is.na(stat)) %>% arrange(desc(stat))
+  set.seed(123)
+  gseGO(geneList = setNames(gl$stat, gl$gene), OrgDb = org.Hs.eg.db, keyType = "ENSEMBL",
+        ont = "ALL", minGSSize = 10, maxGSSize = 500, pvalueCutoff = 0.05,
+        pAdjustMethod = "BH", eps = 0, verbose = FALSE)
+}
+```
+
+## 6. Run every comparison: DESeq2 results, DEG tables, volcano plots, heatmaps (fast)
+
+```{r}
+res <- list(); summary_tab <- list()
+for (i in seq_len(nrow(comparisons))) {
+  nm <- comparisons$name[i]; pos <- comparisons$pos[i]; neg <- comparisons$neg[i]
+  message("== ", nm, ":  ", pos, "  vs  ", neg)
+  r <- get_res(pos, neg); res[[nm]] <- r
+  write.csv(r, sprintf("iPSC_results/%s_DESeq2_filtered_all_genes.csv", nm), row.names = FALSE)
+
+  sig <- r[is_deg(r), ]
+  write.csv(sig, sprintf("iPSC_results/%s_significant.csv", nm), row.names = FALSE)
+  summary_tab[[nm]] <- data.frame(comparison = nm, genes_tested = sum(!is.na(r$padj)),
+    up = sum(sig$log2FoldChange > 0), down = sum(sig$log2FoldChange < 0))
+
+  # volcano (adjusted P)
+  v <- r %>% filter(!is.na(padj)) %>% mutate(sig = if_else(padj <= padj_cut & abs(log2FoldChange) >= lfc_cut, "FDR sig", "n.s."))
+  p <- ggplot(v, aes(log2FoldChange, -log10(padj), color = sig)) + geom_point(alpha = .6) +
+    scale_color_manual(values = c("FDR sig" = "firebrick", "n.s." = "azure3")) +
+    geom_hline(yintercept = -log10(padj_cut), linetype = 2, color = "grey38") +
+    geom_label_repel(data = slice_min(filter(v, sig == "FDR sig"), padj, n = 15),
+                     aes(label = gene_name), size = 3, max.overlaps = Inf) +
+    labs(title = nm, y = "-log10 adjusted P") + theme_bw(base_size = 13)
+  ggsave(sprintf("iPSC_results/%s_volcano.pdf", nm), p, width = 7, height = 6)
+  print(p)
+
+  # heatmap of FDR genes in the two groups being compared (top 50 by padj)
+  if (nrow(sig) >= 2) {
+    top <- slice_min(sig, padj, n = 50, with_ties = FALSE)$gene
+    cols <- rownames(coldata)[coldata$group %in% c(pos, neg)]
+    m <- normalized_counts[top, cols, drop = FALSE]
+    ann <- HeatmapAnnotation(group = coldata[cols, "group"])
+    pdf(sprintf("iPSC_results/%s_heatmap.pdf", nm), width = 7, height = 8)
+    draw(Heatmap(t(scale(t(m))), top_annotation = ann, show_row_names = nrow(m) <= 60,
+                 row_labels = sig$gene_name[match(rownames(m), sig$gene)],
+                 name = "scaled vst")); dev.off()
+  }
+}
+summary_tab <- bind_rows(summary_tab); print(summary_tab)
+write.csv(summary_tab, "iPSC_results/iPSC_DEG_counts_summary.csv", row.names = FALSE)
+```
+
+## 6b. GSEA (optional and slow; run when you are ready)
+
+```{r, eval=FALSE}
+gse <- list()
+for (nm in names(res)) {
+  message("GSEA: ", nm)
+  gse[[nm]] <- setReadable(run_gsea(res[[nm]]), OrgDb = org.Hs.eg.db, keyType = "ENSEMBL")  # symbols in core_enrichment
+  write.csv(as.data.frame(gse[[nm]]), sprintf("iPSC_results/%s_GSEA.csv", nm), row.names = FALSE)
+  if (nrow(as.data.frame(gse[[nm]])) > 0) {
+    pdf(sprintf("iPSC_results/%s_GSEA_dotplot.pdf", nm), width = 10, height = 8)
+    print(dotplot(gse[[nm]], showCategory = 12, split = ".sign") + facet_grid(. ~ .sign) + ggtitle(nm)); dev.off()
+  }
+}
+```
+
+## 7a. Pairs of disease signature and AGO treatment start (cross-start pairs use independent samples)
+
+```{r}
+pairs <- tribble(~g,~dis_start,~ago_start,
+  "PSEN2","D21","D14", "PSEN2","D14","D21", "APP","D21","D14", "APP","D14","D21",
+  "PSEN2","D14","D14", "PSEN2","D21","D21", "APP","D14","D14", "APP","D21","D21")   # last 4 = supporting only
+```
+
+## 7b. Does AGO correct the mutant changes? Rank-based test (no FDR cutoff needed)
+
+```{r}
+rank_test <- function(g, dis_start, ago_start, n = 200) {      # no FDR cutoff needed
+  dis <- res[[paste0("Disease_", g, "_", dis_start)]] %>% filter(!is.na(stat)) %>% arrange(desc(stat))
+  ago <- res[[paste0("AGO_", g, "_", ago_start)]]     %>% filter(!is.na(stat)) %>% arrange(desc(stat))
+  sets <- bind_rows(data.frame(term = "Disease_up", gene = head(dis$gene, n)),
+                    data.frame(term = "Disease_down", gene = tail(dis$gene, n)))
+  set.seed(123)
+  as.data.frame(GSEA(setNames(ago$stat, ago$gene), TERM2GENE = sets, minGSSize = 10, pvalueCutoff = 1,
+                     pAdjustMethod = "BH", eps = 0, verbose = FALSE)) %>%
+    mutate(line = g, signature_from = dis_start, AGO_from = ago_start)
+}
+rank_res <- pmap_dfr(filter(pairs, dis_start != ago_start), ~ rank_test(..1, ..2, ..3))
+print(rank_res[, c("line","signature_from","AGO_from","ID","NES","pvalue","p.adjust")])
+write.csv(rank_res, "iPSC_results/iPSC_reversal_rankbased.csv", row.names = FALSE)
+# If AGO corrects the changes: Disease_up NES < 0 and Disease_down NES > 0.
+```
