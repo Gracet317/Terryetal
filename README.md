@@ -1,4 +1,4 @@
-# Terryetal
+# Terry et al
 Agomelatine in TgF344-AD rats and human iPSC-derived neurons: RNA-seq analysis code
 
 Code for the RNA-seq analyses in Terry et al., "[manuscript title]" ([journal], [year]).
