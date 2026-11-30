@@ -1,0 +1,147 @@
+---
+title: "TgF344-AD rat hippocampus RNA-seq: AGO vs non-treated (DESeq2 and GSEA)"
+output:
+  html_document:
+    df_print: paged
+---
+
+Run once per sex: set `sex` to "female" or "male" in the setup chunk.
+Filter: >= 10 raw counts in >= 5 of the 10 samples.
+Differentially expressed genes: Benjamini-Hochberg adjusted P <= 0.1 and |log2 fold-change| >= 0.1.
+GSEA: clusterProfiler gseGO on all tested genes ranked by the DESeq2 Wald statistic, Benjamini-Hochberg adjusted (adjusted P < 0.05).
+
+## Setup
+
+```{r setup}
+# Install once if needed:
+# install.packages(c("readxl", "tidyverse", "ggrepel", "BiocManager"))
+# BiocManager::install(c("DESeq2", "ComplexHeatmap", "clusterProfiler", "org.Rn.eg.db", "enrichplot"))
+
+library(readxl); library(DESeq2); library(ComplexHeatmap)
+library(clusterProfiler); library(org.Rn.eg.db); library(enrichplot)
+library(tidyverse); library(ggrepel)
+
+knitr::opts_knit$set(root.dir = "path/to/working/folder")   # EDIT: folder containing the counts file
+
+sex      <- "female"                                # EDIT: "female" or "male"
+counts_f <- paste0(sex, "_raw_counts.xlsx")         # genes in column "gene"; 5 control columns then 5 AGO columns
+padj_cut <- 0.1
+lfc_cut  <- 0.1
+prefix   <- if (sex == "female") "F NTvTR" else "M NTvTR"
+```
+
+## 1. Counts: collapse rows that share a gene symbol
+
+```{r counts}
+raw_counts <- as.data.frame(read_excel(counts_f))
+raw_collapsed <- raw_counts %>%
+  filter(!is.na(gene), gene != "") %>%
+  group_by(gene) %>%
+  summarise(across(everything(), sum), .groups = "drop")
+raw_counts_mat <- raw_collapsed[, -1] %>% as.matrix()
+rownames(raw_counts_mat) <- raw_collapsed$gene
+anyDuplicated(rownames(raw_counts_mat))   # should be 0
+dim(raw_counts_mat)
+```
+
+## 2. Sample table
+
+```{r coldata}
+# Columns 1-5 = non-treated (Control), columns 6-10 = AGO-treated. CHECK against your file.
+coldata <- data.frame(condition = factor(c(rep("Control", 5), rep("AGO", 5)), levels = c("Control", "AGO")))
+rownames(coldata) <- colnames(raw_counts_mat)
+coldata
+stopifnot(all(rownames(coldata) == colnames(raw_counts_mat)))
+```
+
+## 3. Low-count filter and DESeq2
+
+```{r deseq}
+dds <- DESeqDataSetFromMatrix(countData = round(raw_counts_mat), colData = coldata, design = ~ condition)
+
+keep <- rowSums(counts(dds) >= 10) >= 5
+cat("Genes before filtering:", nrow(dds), " after:", sum(keep), " removed:", nrow(dds) - sum(keep), "\n")
+dds <- dds[keep, ]
+
+dds <- DESeq(dds)
+res <- results(dds, contrast = c("condition", "AGO", "Control"), pAdjustMethod = "BH")
+summary(res)
+```
+
+## 4. Differentially expressed genes
+
+```{r deg}
+res_df <- as.data.frame(res) %>% tibble::rownames_to_column("gene")
+res_sig <- res_df %>% filter(!is.na(padj), padj <= padj_cut, abs(log2FoldChange) >= lfc_cut)
+nrow(res_sig)                                     # expect 21 (female) or 11 (male)
+res_sig %>% arrange(padj)
+write.csv(res_sig, paste0(prefix, " Sig FC one.csv"), row.names = FALSE)
+write.csv(res_df,  paste0(prefix, " DESeq2 all tested genes.csv"), row.names = FALSE)
+```
+
+## 5. Variance-stabilised counts and PCA
+
+```{r pca}
+vsd <- vst(dds, blind = FALSE)
+normalized_counts <- assay(vsd)
+write.csv(normalized_counts, paste0(sex, " NC.csv"), row.names = TRUE)
+
+plotPCA(vsd, intgroup = "condition")
+
+pca <- prcomp(t(normalized_counts), center = TRUE, scale. = FALSE)
+pcs <- data.frame(PC1 = pca$x[, 1], PC2 = pca$x[, 2], type = rownames(pca$x),
+                  Condition = coldata$condition)
+ggplot(pcs, aes(PC1, PC2, col = Condition)) +
+  geom_point(size = 2) + geom_text(aes(label = type), hjust = -0.1, vjust = -0.1, size = 4) +
+  coord_fixed() + theme_bw(base_size = 13) +
+  scale_color_manual(values = c(Control = "lightcoral", AGO = "midnightblue"))
+
+# Sex-labelling check: Xist (female) and Y-linked genes (male) should separate the sexes
+normalized_counts[intersect(c("Xist", "Ddx3y", "Kdm5d", "Eif2s3y", "Uty"), rownames(normalized_counts)), ]
+```
+
+## 6. Heatmap of the differentially expressed genes
+
+```{r heatmap}
+sig_mat <- normalized_counts[res_sig$gene, ]
+col_anno <- HeatmapAnnotation(df = coldata, col = list(condition = c(AGO = "lightcoral", Control = "midnightblue")))
+Heatmap(t(scale(t(sig_mat))), top_annotation = col_anno, show_row_names = TRUE,
+        name = "scaled normalized\nexpression")
+write.csv(sig_mat, paste0(sex, " Rb.csv"), row.names = TRUE)
+```
+
+## 7. Volcano plot
+
+```{r volcano}
+res2 <- res_df %>% mutate(sig = if_else(!is.na(padj) & padj <= padj_cut & abs(log2FoldChange) >= lfc_cut,
+                                        "sig", "not sig"))
+ggplot(res2, aes(log2FoldChange, -log10(padj))) +
+  geom_point(aes(color = sig)) +
+  scale_color_manual(values = c("not sig" = "azure3", "sig" = "cornflowerblue")) +
+  ggrepel::geom_label_repel(data = res_sig, aes(label = gene)) +
+  geom_hline(yintercept = -log10(padj_cut), linetype = 2, color = "grey25") +
+  geom_vline(xintercept = c(-lfc_cut, lfc_cut), linetype = 2, color = "grey25") +
+  theme_bw(base_size = 14)
+```
+
+## 8. GSEA (all tested genes ranked by the Wald statistic)
+
+```{r gsea}
+gene_list <- res_df %>% filter(!is.na(stat)) %>% arrange(desc(stat)) %>% { setNames(.$stat, .$gene) }
+
+set.seed(123)   # EDIT/REMOVE if your original run did not set a seed; results can differ slightly between runs
+gse <- gseGO(geneList = gene_list, ont = "ALL", keyType = "SYMBOL",
+             minGSSize = 10, maxGSSize = 500, pvalueCutoff = 0.05,
+             pAdjustMethod = "BH", eps = 0, OrgDb = org.Rn.eg.db, verbose = TRUE)
+
+dotplot(gse, showCategory = 5, title = "Enriched Pathways", split = ".sign") + facet_grid(. ~ .sign)
+gse_df <- as.data.frame(gse)
+gse_df[, c("Description", "NES", "setSize", "p.adjust")] %>% arrange(p.adjust) %>% head(15)
+write.csv(gse_df, paste0(prefix, " GSE.csv"), row.names = FALSE)
+```
+
+## Session information
+
+```{r session}
+sessionInfo()
+```
